@@ -1,6 +1,7 @@
 import * as dotenv from 'dotenv';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import matter from 'gray-matter';
 import { captionCandidates } from './lib/learning-captions';
 import { analyze } from './lib/learning-analysis';
@@ -36,8 +37,10 @@ function index() {
 }
 
 async function uploadIds(handle:string,cutoff:number):Promise<string[]> {
-    const c=await api('channels',{part:'contentDetails',forHandle:handle});
-    const playlistId=c.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+    const c=await api('channels',{part:'contentDetails,statistics',forHandle:handle});
+    const found=c.items?.[0];
+    if(found?.statistics?.videoCount==='0') return [];
+    const playlistId=found?.contentDetails?.relatedPlaylists?.uploads;
     if(!playlistId) throw Error('Uploads playlist not found');
     let pageToken='';
     const ids:string[]=[];
@@ -111,9 +114,14 @@ async function processVideo(video:Video, existing?:string) {
     };
     const yaml=Object.entries(header).map(([key,value])=>key+': '+(typeof value==='string'?jsonScalar(value):JSON.stringify(value))).join('\n');
     const ratio=(metrics.ratio*100).toFixed(2);
-    const article='---\n'+yaml+'\n---\n\n<!-- learning-quality:2 -->\n\n> 片长 '+clock(duration)+' · 字幕覆盖 '+ratio+'% · '+a.ranges.length+' 段已按原始时间戳复核。\n\n'+a.body;
+    const preface='---\n'+yaml+'\n---\n\n<!-- learning-quality:2 -->\n\n> 片长 '+clock(duration)+' · 字幕覆盖 '+ratio+'% · '+a.ranges.length+' 段已按原始时间戳复核。\n\n';
+    const simplify=(text:string)=>execFileSync('/usr/bin/python3',[process.env.LEARNING_LOCAL_QA!,'--simplify'],{input:text,encoding:'utf8'});
+    const original=a.body.match(/^> (.+)$/m)?.[1];
+    const keepQuote=!original || simplify(original)===original;
+    const body=keepQuote?a.body:a.body.replace(/\n\n\*\*重要原话\*\*[^\n]+\n\n> [^\n]+\n\n[^\n]+/,'');
+    const article=simplify(preface+body);
     const proof={version:2,videoId:id,file:rel,sha256:hash(article),transcriptSha256:a.transcriptHash,coverage:measured,
-        segments:a.ranges,verifiedSegments:a.ranges.length,claimCount:a.claimCount,quoteCount:a.quoteCount,kind:existing?'repair':'new',
+        segments:a.ranges,verifiedSegments:a.ranges.length,claimCount:a.claimCount,quoteCount:keepQuote?a.quoteCount:0,kind:existing?'repair':'new',
         previousSha256:previous?hash(previous):null};
     fs.mkdirSync(cacheDir,{recursive:true,mode:0o700});
     fs.writeFileSync(path.join(cacheDir,id+'.md'),article,{mode:0o600});
@@ -122,11 +130,11 @@ async function processVideo(video:Video, existing?:string) {
     fs.writeFileSync(proofFile+'.tmp',JSON.stringify(proof,null,2)+'\n',{mode:0o600});
     fs.renameSync(proofFile+'.tmp',proofFile);
     fs.writeFileSync(rel,article);
-    emit('SAVED',{id,file:rel,segments:a.ranges.length,claims:a.claimCount,quotes:a.quoteCount,kind:proof.kind});
+    emit('SAVED',{id,file:rel,segments:a.ranges.length,claims:a.claimCount,quotes:proof.quoteCount,kind:proof.kind});
 }
 
 async function main(){
-    if(process.env.NO_PUSH!=='1'||!evidenceDir||!cacheDir){
+    if(process.env.NO_PUSH!=='1'||!evidenceDir||!cacheDir||!process.env.LEARNING_LOCAL_QA){
         throw Error('Full QA publishing requires the existing local run_weekly.sh wrapper; direct generation into the Git checkout is disabled.');
     }
     if(!keys.length) throw Error('YouTube credential missing');
