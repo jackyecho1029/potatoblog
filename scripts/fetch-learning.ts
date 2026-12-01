@@ -74,6 +74,7 @@ const cleanMeta=(s:string)=>s.replace(/[\r\n]+/g,' ').trim().replace(/---+/g,'â€
 const jsonScalar=(s:string)=>JSON.stringify(cleanMeta(s));
 const evidenceDir=process.env.LEARNING_EVIDENCE_DIR||'';
 const cacheDir=process.env.LEARNING_DRAFT_DIR||'';
+const allocatedPaths=new Set<string>();
 
 async function processVideo(video:Video, existing?:string) {
     const {id,snippet}=video, duration=durationMs(video.contentDetails.duration);
@@ -98,8 +99,10 @@ async function processVideo(video:Video, existing?:string) {
     const lenny=/lenny.*(?:podcast|rachitsky)/i.test(snippet.channelTitle);
     const guest=(snippet.title.split('|').length>1?snippet.title.split('|').pop()!:snippet.title).trim();
     let rel=existing || 'posts/learning/'+date+'-'+(lenny?'lenny-'+safeFile(guest):safeFile(snippet.title))+'.md';
-    if(!existing&&fs.existsSync(rel)) rel=rel.replace(/\.md$/,'-'+id+'.md');
+    if(!existing&&(fs.existsSync(rel)||allocatedPaths.has(rel))) rel=rel.replace(/\.md$/,'-'+id+'.md');
     if(!/^posts\/learning\/[a-zA-Z0-9_-]+\.md$/.test(rel)) throw Error('Unexpected output path');
+    if(allocatedPaths.has(rel) || (!existing && fs.existsSync(rel))) throw Error('Output path collision');
+    allocatedPaths.add(rel);
     const previous=existing ? fs.readFileSync(existing,'utf8') : undefined;
     const old=previous ? matter(previous).data : {};
     // Keep a replayable draft outside posts; only evidence-bound files enter the checkout.
@@ -165,9 +168,10 @@ async function main(){
         const days=Number(process.env.MAX_DAYS||14);
         if(!Number.isInteger(days)||days<1||days>90)throw Error('Invalid scan date range');
         const cutoff=Date.now()-days*86400_000;
+        const selected=new Map<string,Video>();
         for(const handle of channels){
             try{
-                const ids=(await uploadIds(handle,cutoff)).filter(id=>!indexed.has(id)&&!blocked.has(id)&&!seen.has(id));
+                const ids=(await uploadIds(handle,cutoff)).filter(id=>!indexed.has(id)&&!blocked.has(id)&&!selected.has(id));
                 const contents=await details(ids);
                 for(const id of ids.filter(id=>!contents.some(v=>v.id===id))) emit('UNAVAILABLE',{id,handle});
                 const min=handle==='@joanna-wiebe'?7:handle==='@GregIsenberg'?25:15;
@@ -176,11 +180,18 @@ async function main(){
                 for(const v of contents){
                     const duration=durationMs(v.contentDetails.duration);
                     if(duration>=min*60_000&&!/\bshorts\b/i.test(v.snippet.title)&&Date.parse(v.snippet.publishedAt)>=cutoff)
-                        await handleVideo(v);
+                        selected.set(v.id,v);
                 }
             }catch(e){emit('CHANNEL_ERROR',{handle,reason:safeErr(e)});}
         }
         emit('SCAN',{channelsScanned:scanned,channelsExpected:channels.length});
+        const configured=Number(process.env.LEARNING_VIDEO_WORKERS||'1');
+        const count=Number.isInteger(configured)&&configured>=1&&configured<=3?configured:1;
+        const pending=[...selected.values()];
+        let next=0;
+        await Promise.all(Array.from({length:Math.min(count,pending.length)},async()=>{
+            while(next<pending.length) await handleVideo(pending[next++]);
+        }));
     }
 }
 main().catch(e=>{console.error(safeErr(e));process.exitCode=1;});
