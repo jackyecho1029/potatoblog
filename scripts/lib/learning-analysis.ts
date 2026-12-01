@@ -104,11 +104,28 @@ const clean=(s:unknown,max=1200):string=>{
 };
 const heading=(s:unknown)=>clean(s,150).replace(/^[#\s]+/,'');
 const useRef=(id:string, cue:IndexedCue)=>`[${clock(cue.start)}](https://www.youtube.com/watch?v=${id}&t=${Math.floor(cue.start/1000)}s)`;
+// Reviewers sometimes conflate two nearby models. Keep versioned names anchored in the cited window.
+function verifyNamedVersions(text:string, excerpt:string) {
+    const versions=text.match(/\b(?:Fable|Opus|Sonnet|Haiku|Gemini|GLM|GPT)[-\s]+\d+(?:\.\d+)?/gi) || [];
+    const normalize=(t:string)=>t.toLowerCase().replace(/[-\s]+/g,' ');
+    for(const value of versions){
+        const name=normalize(value).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+        if(!new RegExp('\\b'+name+'(?![\\d.])').test(normalize(excerpt)))
+            throw Error('Versioned model name not found in cited window: '+value);
+    }
+}
 
 async function section(cues: IndexedCue[], title:string, lenny:boolean, n:number):Promise<Section> {
     const captions=cues.map(numbered).join('\n');
     const cache=path.join(process.env.LEARNING_DRAFT_DIR!, 'section-'+hash('schema-v2\n'+title+'\n'+captions)+'.json');
-    if(fs.existsSync(cache)) return JSON.parse(fs.readFileSync(cache,'utf8')) as Section;
+    if(fs.existsSync(cache)) {
+        const verified=JSON.parse(fs.readFileSync(cache,'utf8')) as Section;
+        try {
+            for(const p of verified.points) verifyNamedVersions(p.claim,cues.filter(c=>c.id>=p.first&&c.id<=p.last).map(c=>c.text).join(' '));
+            verifyNamedVersions(verified.topic,captions);
+            return verified;
+        } catch { /* re-audit an older checkpoint if its version reference is not supported */ }
+    }
     // Derive all evidence windows from real cue times. Models select a window ID,
     // not invented timestamps or hand-counted cue positions.
     const origin=cues[0].start;
@@ -137,10 +154,13 @@ async function section(cues: IndexedCue[], title:string, lenny:boolean, n:number
                 const rows=Number.isInteger(p.window)?ranges[p.window-1]:undefined;
                 if(!rows)throw Error('Unknown evidence window');
                 used.add(p.window);
-                return {claim:clean(p.claim,430),first:rows[0].id,last:rows[rows.length-1].id};
+                const claim=clean(p.claim,430);
+                verifyNamedVersions(claim,rows.map(c=>c.text).join(' '));
+                return {claim,first:rows[0].id,last:rows[rows.length-1].id};
             }).sort((a,b)=>a.first-b.first);
             if(used.size!==ranges.length || new Set(points.map(p=>p.claim)).size!==points.length)
                 throw Error('One or more evidence windows have no distinct claim');
+            verifyNamedVersions(topic,captions);
             let quote:Quote|undefined;
             const q=raw.quote;
             if(q&&Number.isInteger(q.window)&&typeof q.original==='string'&&ranges[q.window-1]){
@@ -212,7 +232,9 @@ export async function analyze(id:string,title:string,lenny:boolean,cues:IndexedC
     const sections:Section[]=Array(groups.length);
     let next=0,done=0;
     const errors:unknown[]=[];
-    await Promise.all(Array.from({length:Math.min(4,groups.length)},async()=>{
+    const workers=Number(process.env.LEARNING_ANALYSIS_WORKERS || '4');
+    const concurrency=Number.isInteger(workers)&&workers>=1&&workers<=8?workers:4;
+    await Promise.all(Array.from({length:Math.min(concurrency,groups.length)},async()=>{
         while(next<groups.length&&!errors.length){
             const i=next++;
             try { sections[i]=await section(groups[i],title,lenny,i+1); progress(++done,groups.length); }
