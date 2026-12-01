@@ -17,8 +17,9 @@ type Schema = Record<string,unknown>;
 const str={type:'string'}, integer={type:'integer'}, bool={type:'boolean'};
 const list=(items:Schema)=>({type:'array',items});
 const shape=(properties:Record<string,Schema>,required=Object.keys(properties)):Schema=>({type:'object',properties,required,additionalProperties:false});
-const sectionSchema=shape({topic:str,points:list(shape({claim:str,first:integer,last:integer})),
-    quote:shape({original:str,translation:str,first:integer,last:integer})},['topic','points']);
+type WindowDraft={topic:string; points:{claim:string; window:number}[]; quote?:{original:string;translation:string;window:number}};
+const sectionSchema=shape({topic:str,points:list(shape({claim:str,window:integer})),
+    quote:shape({original:str,translation:str,window:integer})},['topic','points']);
 const reviewSchema=shape({unsupported:list(integer),missingMajorTopic:bool,titleSupported:bool,quoteAccurate:bool,feedback:str});
 const synthesisSchema=shape({title:str,category:str,brief:str,takeaways:str,root:str,trunk:str,boundary:str,principle:str,refs:list(str),
     lessons:list(shape({title:str,question:str,method:str,exercise:str,test:str,refs:list(str)}))});
@@ -108,41 +109,65 @@ async function section(cues: IndexedCue[], title:string, lenny:boolean, n:number
     const captions=cues.map(numbered).join('\n');
     const cache=path.join(process.env.LEARNING_DRAFT_DIR!, 'section-'+hash('schema-v2\n'+title+'\n'+captions)+'.json');
     if(fs.existsSync(cache)) return JSON.parse(fs.readFileSync(cache,'utf8')) as Section;
+    // Derive all evidence windows from real cue times. Models select a window ID,
+    // not invented timestamps or hand-counted cue positions.
+    const origin=cues[0].start;
+    const extent=cues[cues.length-1].start-origin;
+    const width=Math.min(150_000, Math.max(35_000, Math.ceil((extent+1)/4)));
+    const buckets=new Map<number,IndexedCue[]>();
+    for(const cue of cues){
+        const k=Math.floor((cue.start-origin)/width);
+        const rows=buckets.get(k)||[];
+        rows.push(cue); buckets.set(k,rows);
+    }
+    const ranges=[...buckets.values()];
+    const excerpts=ranges.map((rows,i)=>({window:i+1,from:clock(rows[0].start),to:clock(rows[rows.length-1].end),
+        text:rows.map(c=>c.text).join(' ')}));
     let feedback='';
-    for(let attempt=0;attempt<3;attempt++){
+    for(let attempt=0;attempt<4;attempt++){
         try{
-            const raw=await model<Section>(
-                '通读本段从开头到结尾全部字幕，按原顺序提炼 3–5 个独立要点（每个 100–200 中文字，极短收尾段允许 1–2 个）。把主持人转述、嘉宾看法和事实区分清楚。只写字幕实际支持的内容，保留限制和因果条件。长段要覆盖前中后，不能只写开头。片段主题也必须有证据。返回 { "topic": "...", "points": [{"claim":"...", "first":数字, "last":数字}], "quote":{"original":"...", "translation":"...", "first":数字,"last":数字} }。first/last 是包含该观点证据的字幕行编号，不是秒数；每项范围尽量精确且不超过 180 秒。quote 可选，只选本段连续逐字的一句，最多 16 个词，不可省略或改写，不要选与主旨无关的话。非英文也保留原语。'+(lenny?'Lenny 访谈优先写嘉宾的真实论证，但不要把编辑推论归给嘉宾。':'')+feedback,
-                {title,captions},sectionSchema);
+            const raw=await model<WindowDraft>(
+                '逐一通读窗格并按顺序写要点；每个窗格至少一项、共最多6项，每项90–180汉字。只写这个窗格实际支持的内容，准确区分讲者、观点与事实。若窗格为预告、广告、致谢或闲谈，如实概括，不编造论点。返回 topic（能概括本段）、points[{claim,window}]，可选 quote{original,translation,window}。window 必须是列出的整数编号，不得写时间戳。quote 仅可复制该窗格连续不超过16词的原文，不可改写或省略。'+(lenny?'访谈中多关注嘉宾的思考和实例，不把编辑推论归给他。':'')+feedback,
+                {title,excerpts},sectionSchema);
             const topic=heading(raw.topic);
-            const extent=cues[cues.length-1].start-cues[0].start;
-            if(!Array.isArray(raw.points)||raw.points.length>6||raw.points.length<(extent>120_000?3:1)) throw Error('Missing segment claims');
-            const map=new Map(cues.map(c=>[c.id,c]));
+            if(!Array.isArray(raw.points)||raw.points.length>6||raw.points.length<ranges.length)
+                throw Error('One or more evidence windows have no claim');
+            const used=new Set<number>();
             const points=raw.points.map(p=>{
-                const first=map.get(p.first), last=map.get(p.last);
-                if(!first||!last||p.first>p.last||last.end-first.start>180_000) throw Error('Invalid cue reference for a claim');
-                return {claim:clean(p.claim,430),first:p.first,last:p.last};
+                const rows=Number.isInteger(p.window)?ranges[p.window-1]:undefined;
+                if(!rows)throw Error('Unknown evidence window');
+                used.add(p.window);
+                return {claim:clean(p.claim,430),first:rows[0].id,last:rows[rows.length-1].id};
             }).sort((a,b)=>a.first-b.first);
-            if(new Set(points.map(p=>p.claim)).size!==points.length) throw Error('Duplicate segment claims');
-            if(extent>240_000&&(map.get(points[0].first)!.start>cues[0].start+extent*.48 ||
-                map.get(points[points.length-1].last)!.end<cues[0].start+extent*.62)) throw Error('Segment claims do not span the excerpt');
+            if(used.size!==ranges.length || new Set(points.map(p=>p.claim)).size!==points.length)
+                throw Error('One or more evidence windows have no distinct claim');
             let quote:Quote|undefined;
             const q=raw.quote;
-            if(q && verifiedQuote(cues,q.first,q.last,q.original)) {
-                try { quote={original:q.original,translation:clean(q.translation,120),first:q.first,last:q.last}; } catch { /* no unsourced quote */ }
+            if(q&&Number.isInteger(q.window)&&typeof q.original==='string'&&ranges[q.window-1]){
+                const rows=ranges[q.window-1];
+                for(let a=0;a<rows.length&&!quote;a++){
+                    for(let b=a;b<Math.min(rows.length,a+8);b++){
+                        if(verifiedQuote(rows,rows[a].id,rows[b].id,q.original)){
+                            try{quote={original:q.original,translation:clean(q.translation,120),first:rows[a].id,last:rows[b].id};}catch{}
+                            break;
+                        }
+                    }
+                }
             }
+            const toWindow=(id:number)=>ranges.findIndex(r=>r[0].id<=id&&r[r.length-1].id>=id)+1;
             const verdict=await model<{unsupported:number[]; missingMajorTopic:boolean; titleSupported:boolean; quoteAccurate:boolean; feedback:string}>(
-                '审查下面片段。对每条要点检查指定 first–last 范围（含上下文），核对是谁说的、数字及因果。引用按原文与译义核对。只有遗漏本段独立的重要主题才置 missingMajorTopic=true，不因没有复述每句而判失败。不要把新的观点补给原文。返回 { "unsupported": [不被证据支持的要点的零起编号], "missingMajorTopic": false, "titleSupported": true, "quoteAccurate": true, "feedback":"指出遗漏或证据对不上的要点、行号及如何修正；通过则空字符串" }。无引用可将 quoteAccurate 置 true。',
-                {captions,topic,points,quote},reviewSchema,1250);
+                '核对各要点是否被其 window 的逐字字幕支持，包括讲者、数字和因果。一项要点只检查对应窗格，不要要求每句都引用；有遗漏的大主题才标 missingMajorTopic，广告/致谢如实说明可通过。标题需概括本段；检查可选短引文译义。返回 { "unsupported":[不被支持的要点零起编号], "missingMajorTopic":false, "titleSupported":true, "quoteAccurate":true, "feedback":"未通过时列出窗格编号和具体缺漏或误写；通过为空" }。',
+                {excerpts,topic,points:points.map(p=>({claim:p.claim,window:toWindow(p.first)})),
+                    quote:quote?{original:quote.original,translation:quote.translation,window:toWindow(quote.first)}:undefined},reviewSchema,1250);
             if(!Array.isArray(verdict.unsupported)||verdict.unsupported.length||verdict.missingMajorTopic!==false||verdict.titleSupported!==true)
-                throw Error('Source review rejected segment '+n+': '+String(verdict.feedback||'missing or unsupported source evidence').slice(0,250));
+                throw Error('Source review rejected segment '+n+': '+String(verdict.feedback||'missing or unsupported source evidence').slice(0,275));
             const verified={topic,points,quote:verdict.quoteAccurate===true?quote:undefined};
             fs.writeFileSync(cache+'.tmp',JSON.stringify(verified),{mode:0o600});
             fs.renameSync(cache+'.tmp',cache);
             return verified;
         }catch(e:any){
-            feedback=' 上一版未通过：'+String(e.message).slice(0,260)+'。请重新通读字幕，用更准确的编号和更保守的归因。';
-            if(attempt===2) throw Error('Segment '+n+' could not be fully verified: '+e.message);
+            feedback=' 上一版未通过：'+String(e.message).slice(0,280)+'。针对所指出的问题修正，其他内容仍须完整。';
+            if(attempt===3) throw Error('Segment '+n+' could not be fully verified: '+e.message);
         }
     }
     throw Error('Segment review exhausted');
