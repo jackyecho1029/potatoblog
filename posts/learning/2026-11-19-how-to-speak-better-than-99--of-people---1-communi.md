@@ -167,3 +167,7 @@ Vinh Giang 从自己练魔术时的经验谈起：做得好和让别人看懂是
 ## 💎 精华收获
 
 开口前给自己一点时间，先确定要说什么，接着用合适的结构让别人听懂。比拼速度或多说几句，往往不如确认对方真正问的是什么。（[00:00](https://www.youtube.com/watch?v=PBUMOJ3M0DQ&t=0s)、[09:02](https://www.youtube.com/watch?v=PBUMOJ3M0DQ&t=542s)、[12:49](https://www.youtube.com/watch?v=PBUMOJ3M0DQ&t=769s)、[27:10](https://www.youtube.com/watch?v=PBUMOJ3M0DQ&t=1630s)、[39:23](https://www.youtube.com/watch?v=PBUMOJ3M0DQ&t=2363s)、[45:16](https://www.youtube.com/watch?v=PBUMOJ3M0DQ&t=2716s)、[52:18](https://www.youtube.com/watch?v=PBUMOJ3M0DQ&t=3138s)、[56:28](https://www.youtube.com/watch?v=PBUMOJ3M0DQ&t=3388s)）
+
+## 补充视频
+
+[This 10-Minute Trick Will Change How Your Voice Sounds Forever | Vinh Giang](https://www.youtube.com/watch?v=JyiGdb2SEMs)
